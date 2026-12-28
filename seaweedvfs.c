@@ -220,7 +220,7 @@ struct swvfs_inode {
 		    * and directories with a stored ino (it is alias-shared/
 		    * rename-stable — see swvfs_iget_key) and the root. */
 	bool stored; /* a directory whose ino is the stored one */
-	bool indexed; /* the daemon was told of a handle (SWVFS_OP_INDEX) */
+	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
 };
 static struct kmem_cache *swvfs_inode_cachep;
 
@@ -2917,7 +2917,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	atomic_set(&si->cache_gen, 0);
 	si->ident = 0;
 	si->stored = false;
-	si->indexed = false;
+	si->indexed = 0;
 	return &si->vfs_inode;
 }
 
@@ -2986,13 +2986,15 @@ static struct inode *swvfs_make_root(struct super_block *sb)
 #define SWVFS_FILEID_PATH_DIR_GEN 0xF3
 #define SWVFS_FILEID_PATH_DIR_INO 0xF4 /* dir handle: stored inode (u64) + path */
 
-/* Tell the daemon, once per cached inode, that its number goes out in a handle. */
+/* Tell each daemon, once per cached inode, that its number goes out in a handle. */
 static void swvfs_index_inode(struct inode *inode, const char *path)
 {
+	s64 connection = atomic64_read(&swvfs_stat_connects);
 	struct swvfs_request *r;
 	int err;
 
-	if (SWVFS_I(inode)->indexed || inode->i_ino == SEAWEEDVFS_ROOT_INO)
+	if (SWVFS_I(inode)->indexed == connection ||
+	    inode->i_ino == SEAWEEDVFS_ROOT_INO)
 		return;
 	r = swvfs_make_req(SWVFS_OP_INDEX, path, strlen(path), NULL, 0, NULL, 0);
 	if (!r)
@@ -3001,7 +3003,7 @@ static void swvfs_index_inode(struct inode *inode, const char *path)
 	err = swvfs_send(r);
 	swvfs_free_req(r);
 	if (!err || err == -ENOSYS)
-		SWVFS_I(inode)->indexed = true;
+		SWVFS_I(inode)->indexed = connection;
 }
 
 static int seaweedvfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
