@@ -58,6 +58,10 @@
 			     * as reply data, or error -ESTALE. Best-effort: the
 			     * kernel falls back to ESTALE, never a wrong object
 			     * (it re-checks the inode after walking the answer). */
+/* A handle of path1 was given to an NFS client: offset = its inode number. The
+ * daemon has the filer find the object by that number, so that the handle is
+ * good after renames. One that does not know the op answers -ENOSYS. */
+#define SWVFS_OP_INDEX 24
 
 #define SWVFS_XATTR_REMOVE 1 /* req.valid bit: removexattr (value absent) */
 #define SWVFS_EXPECT_DIR 2 /* req.valid bit on SETXATTR: expected_ino is a
@@ -134,6 +138,16 @@ struct swvfs_uring_cmd {
 	__u32 reply_len; /* COMMIT: total reply bytes in buf_addr (96 + data) */
 	__u32 _pad;
 }; /* 24 bytes */
+
+/* In swvfs_attr.mode of a directory: `ino` is the number stored with it, which
+ * a rename keeps, and not a hash of its path. A daemon sends it only to a module
+ * with "stored-dir-ino" among the features of /proc/fs/seaweedvfs/status. */
+#define SWVFS_MODE_STORED_INO (1u << 31)
+
+/* RESOLVE mode: what the inode number in the offset is */
+#define SWVFS_RESOLVE_FILE 0 /* a file's */
+#define SWVFS_RESOLVE_DIR_GEN 1 /* a directory's generation, or 0 */
+#define SWVFS_RESOLVE_DIR 2 /* a directory's stored number */
 
 struct swvfs_attr {
 	__u64 ino;

@@ -136,7 +136,7 @@ static bool swvfs_connected;
 /* Introspection counters, served via /proc/fs/seaweedvfs/status      */
 /* ------------------------------------------------------------------ */
 
-#define SWVFS_NR_OPS (SWVFS_OP_RESOLVE + 1) /* opcodes are 1..SWVFS_OP_RESOLVE */
+#define SWVFS_NR_OPS (SWVFS_OP_INDEX + 1) /* opcodes are 1..SWVFS_OP_INDEX */
 
 struct swvfs_op_stats {
 	atomic64_t submitted;
@@ -215,10 +215,12 @@ struct swvfs_inode {
 	struct inode vfs_inode;
 	atomic_t cache_gen;
 	u64 ident; /* iget identity tiebreak (parent ino ^ name hash) for
-		    * DIRECTORIES, whose ino is a path hash: tells two colliding
+		    * DIRECTORIES whose ino is a path hash: tells two colliding
 		    * paths apart so they never fuse into one inode. 0 for files
-		    * (their ino is alias-shared/rename-stable — see
-		    * swvfs_iget_key) and the root. */
+		    * and directories with a stored ino (it is alias-shared/
+		    * rename-stable — see swvfs_iget_key) and the root. */
+	bool stored; /* a directory whose ino is the stored one */
+	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
 };
 static struct kmem_cache *swvfs_inode_cachep;
 
@@ -1021,7 +1023,7 @@ static int swvfs_status_show(struct seq_file *m, void *v)
 		[SWVFS_OP_SETXATTR] = "SETXATTR", [SWVFS_OP_LISTXATTR] = "LISTXATTR",
 		[SWVFS_OP_LINK] = "LINK",	  [SWVFS_OP_MKNOD] = "MKNOD",
 		[SWVFS_OP_STATFS] = "STATFS",	  [SWVFS_OP_LOCK] = "LOCK",
-		[SWVFS_OP_RESOLVE] = "RESOLVE",
+		[SWVFS_OP_RESOLVE] = "RESOLVE",	  [SWVFS_OP_INDEX] = "INDEX",
 	};
 	static const char *const tp_names[] = { "none", "legacy", "ring" };
 	struct swvfs_request *r;
@@ -1048,6 +1050,7 @@ static int swvfs_status_show(struct seq_file *m, void *v)
 	up_read(&swvfs_sb_sem);
 
 	seq_printf(m, "version: %s\n", SEAWEEDVFS_VERSION);
+	seq_puts(m, "features: stored-dir-ino\n");
 	seq_printf(m, "daemon: %s\n", connected ? "connected" : "disconnected");
 	seq_printf(m, "transport: %s\n", tp_names[transport]);
 	seq_printf(m, "daemon_uptime_s: %lu\n", uptime);
@@ -1123,8 +1126,9 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 	inode->i_private = (void *)(jiffies | 1UL);
 }
 
-/* The inode-cache identity of a DIRECTORY: the daemon-assigned ino (a hash of
- * the full path) plus a tiebreak derived from the parent's ino and the name.
+/* The inode-cache identity of a DIRECTORY that the daemon shows with a path hash
+ * (without SWVFS_MODE_STORED_INO): that ino plus a tiebreak derived from the
+ * parent's ino and the name.
  * Two distinct paths can collide on the 64-bit hash alone; keyed only by ino
  * (iget_locked) the pair would fuse into one inode — shared attrs and page
  * cache across two objects. For directories the tiebreak is alias-stable, so
@@ -1137,7 +1141,8 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
  * addressed by ino — reaches only the first match; the attr TTL and
  * directory-generation backstops cover the other.)
  *
- * FILES keep ident 0 — identity is the daemon ino alone, exactly the old
+ * FILES, and directories with a stored ino, keep ident 0 — identity
+ * is the daemon ino alone, exactly the old
  * iget_locked semantics. A file's ino is NOT a path hash when the filer has
  * more to say: it is the stored per-entry inode (stable across renames) or
  * the hard-link id hash (deliberately shared by every link name), so a
@@ -1196,7 +1201,8 @@ static struct inode *swvfs_iget(struct super_block *sb,
 {
 	struct swvfs_iget_key key = {
 		.ino = a->ino,
-		.ident = S_ISDIR(a->mode) ? swvfs_ident(dir, name) : 0,
+		.ident = S_ISDIR(a->mode) && !(a->mode & SWVFS_MODE_STORED_INO) ?
+				 swvfs_ident(dir, name) : 0,
 	};
 	struct inode *inode = iget5_locked(sb, a->ino, swvfs_iget_test,
 					   swvfs_iget_set, &key);
@@ -1207,6 +1213,7 @@ static struct inode *swvfs_iget(struct super_block *sb,
 	if (SWVFS_I_STATE(inode) & I_NEW) {
 		swvfs_apply_attr(inode, a);
 		if (S_ISDIR(inode->i_mode)) {
+			SWVFS_I(inode)->stored = a->mode & SWVFS_MODE_STORED_INO;
 			inode->i_op = &seaweedvfs_dir_inode_ops;
 			inode->i_fop = &seaweedvfs_dir_ops;
 		} else if (S_ISLNK(inode->i_mode)) {
@@ -2909,6 +2916,8 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 		return NULL;
 	atomic_set(&si->cache_gen, 0);
 	si->ident = 0;
+	si->stored = false;
+	si->indexed = 0;
 	return &si->vfs_inode;
 }
 
@@ -2960,14 +2969,13 @@ static struct inode *swvfs_make_root(struct super_block *sb)
  * [u64 inode][NUL-terminated path], with the file/dir kind in the fid_type. The
  * kernel side stays thin: walk the encoded path and check the inode; when that
  * fails (the object was renamed), ask the daemon for the verified current path
- * (SWVFS_OP_RESOLVE, served from its forwarding index) and walk that instead.
+ * (SWVFS_OP_RESOLVE, served from the filer's index of the inode numbers that were
+ * given out, or from its forwarding index) and walk that instead.
  * Both the daemon (verify-before-answer) and the kernel (re-check after the
  * walk) gate on the stored inode, so a reused path can never resolve to the
  * wrong object — every edge degrades to ESTALE.
  *
- * A directory's inode is a path hash, so a directory handle accepts any
- * directory at the resolved path (a recreate is indistinguishable); the export
- * is experimental until directories carry a stored inode + generation.
+ * A directory that is shown with a path hash has its generation in the handle.
  */
 #define SWVFS_FILEID_PATH 0xF1	   /* file handle: inode (u64) + NUL-term path */
 #define SWVFS_FILEID_PATH_DIR 0xF2 /* legacy dir handle: path-hash in the slot */
@@ -2976,6 +2984,27 @@ static struct inode *swvfs_make_root(struct super_block *sb)
  * 0xF2 handles issued before the upgrade keep resolving with their original
  * accept-any-directory semantics (gen 0 = don't check). */
 #define SWVFS_FILEID_PATH_DIR_GEN 0xF3
+#define SWVFS_FILEID_PATH_DIR_INO 0xF4 /* dir handle: stored inode (u64) + path */
+
+/* Tell each daemon, once per cached inode, that its number goes out in a handle. */
+static void swvfs_index_inode(struct inode *inode, const char *path)
+{
+	s64 connection = atomic64_read(&swvfs_stat_connects);
+	struct swvfs_request *r;
+	int err;
+
+	if (SWVFS_I(inode)->indexed == connection ||
+	    inode->i_ino == SEAWEEDVFS_ROOT_INO)
+		return;
+	r = swvfs_make_req(SWVFS_OP_INDEX, path, strlen(path), NULL, 0, NULL, 0);
+	if (!r)
+		return;
+	r->req.offset = inode->i_ino;
+	err = swvfs_send(r);
+	swvfs_free_req(r);
+	if (!err || err == -ENOSYS)
+		SWVFS_I(inode)->indexed = connection;
+}
 
 static int seaweedvfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
 				struct inode *parent)
@@ -2983,7 +3012,7 @@ static int seaweedvfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
 	u64 ino = inode->i_ino;
 	struct dentry *dentry;
 	char *buf, *path;
-	int plen, words, ret = FILEID_INVALID;
+	int plen, words, type, ret = FILEID_INVALID;
 
 	/* Need a *connected* alias so the path is rooted at the mount and will
 	 * round-trip through fh_to_dentry; any such alias resolves to this inode
@@ -3002,11 +3031,17 @@ static int seaweedvfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
 	if (IS_ERR(path))
 		goto out;
 
-	/* Handle layout: one u64 (a file's inode number; a directory's
-	 * generation — its path-hash inode moves with renames and is
-	 * recomputable from the path anyway), then the NUL-terminated path. */
-	if (S_ISDIR(inode->i_mode))
+	/* Handle layout: one u64 (the inode number; for a directory shown with a
+	 * path hash, which moves with renames and is recomputable from the path
+	 * anyway, its generation), then the NUL-terminated path. */
+	if (!S_ISDIR(inode->i_mode)) {
+		type = SWVFS_FILEID_PATH;
+	} else if (SWVFS_I(inode)->stored) {
+		type = SWVFS_FILEID_PATH_DIR_INO;
+	} else {
+		type = SWVFS_FILEID_PATH_DIR_GEN;
 		ino = inode->i_generation;
+	}
 	plen = strlen(path) + 1;	/* keep the NUL so decode stays bounded */
 	words = DIV_ROUND_UP(sizeof(ino) + plen, sizeof(__u32));
 	if (words > *max_len) {
@@ -3017,7 +3052,9 @@ static int seaweedvfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
 	memcpy(fh, &ino, sizeof(ino));
 	memcpy((char *)fh + sizeof(ino), path, plen);
 	*max_len = words;
-	ret = S_ISDIR(inode->i_mode) ? SWVFS_FILEID_PATH_DIR_GEN : SWVFS_FILEID_PATH;
+	ret = type;
+	if (type != SWVFS_FILEID_PATH_DIR_GEN)
+		swvfs_index_inode(inode, path);
 out:
 	kfree(buf);
 	dput(dentry);
@@ -3056,23 +3093,33 @@ static struct dentry *swvfs_path_to_dentry(struct super_block *sb, char *path)
 	return parent;
 }
 
-/* Decode the (client-controlled) handle into *ino, *is_dir, and a
+/* Decode the (client-controlled) handle into *ino, *kind (SWVFS_RESOLVE_*), and a
  * NUL-terminated, bounded path buffer (kmalloc'd). The length checks matter:
  * fh_len comes off the wire, and struct fid lives in a knfsd_fh capped at
  * MAX_HANDLE_SZ — an unchecked read past it is an out-of-bounds access. NULL on
  * a handle we don't recognise (-> ESTALE), ERR_PTR on OOM. */
 static char *swvfs_fh_decode(struct fid *fid, int fh_len, int fh_type, u64 *ino,
-			     bool *is_dir)
+			     u32 *kind)
 {
 	size_t nbytes, plen;
 	char *path;
 
-	if (fh_type != SWVFS_FILEID_PATH && fh_type != SWVFS_FILEID_PATH_DIR &&
-	    fh_type != SWVFS_FILEID_PATH_DIR_GEN)
+	switch (fh_type) {
+	case SWVFS_FILEID_PATH:
+		*kind = SWVFS_RESOLVE_FILE;
+		break;
+	case SWVFS_FILEID_PATH_DIR:
+	case SWVFS_FILEID_PATH_DIR_GEN:
+		*kind = SWVFS_RESOLVE_DIR_GEN;
+		break;
+	case SWVFS_FILEID_PATH_DIR_INO:
+		*kind = SWVFS_RESOLVE_DIR;
+		break;
+	default:
 		return NULL;
+	}
 	if (fh_len <= 0 || fh_len > MAX_HANDLE_SZ / (int)sizeof(__u32))
 		return NULL;
-	*is_dir = (fh_type != SWVFS_FILEID_PATH);
 	nbytes = (size_t)fh_len * sizeof(__u32);
 	if (nbytes <= sizeof(*ino))
 		return NULL;	/* need the u64 plus at least one path byte */
@@ -3092,25 +3139,27 @@ static char *swvfs_fh_decode(struct fid *fid, int fh_len, int fh_type, u64 *ino,
 
 /* Walk `path` and accept the dentry it lands on. A file handle must match its
  * inode exactly, so a directory (or a recreated file) squatting the old path
- * can't satisfy it — it falls through to the daemon resolve instead. For a
- * directory handle `ino` carries the GENERATION (0 = legacy handle: accept any
+ * can't satisfy it — it falls through to the daemon resolve instead. The same
+ * holds for a directory handle with a stored inode. For one with a generation
+ * `ino` carries that (0 = legacy handle: accept any
  * directory, the semantics it was issued under); a recreated directory has a
  * fresh generation and falls through to the daemon resolve, which then also
  * fails it — never the wrong directory. `path` is consumed in place. Returns a
  * ref'd dentry or ERR_PTR(-ESTALE). */
 static struct dentry *swvfs_walk_verify(struct super_block *sb, char *path,
-					u64 ino, bool is_dir)
+					u64 ino, u32 kind)
 {
 	struct dentry *d = swvfs_path_to_dentry(sb, path);
 	bool ok;
 
 	if (IS_ERR(d))
 		return d;
-	if (is_dir)
+	if (kind == SWVFS_RESOLVE_DIR_GEN)
 		ok = d_is_dir(d) &&
 		     (ino == 0 || d_inode(d)->i_generation == (u32)ino);
 	else
-		ok = d_inode(d)->i_ino == ino;
+		ok = d_is_dir(d) == (kind == SWVFS_RESOLVE_DIR) &&
+		     d_inode(d)->i_ino == ino;
 	if (ok)
 		return d;
 	dput(d);
@@ -3121,7 +3170,7 @@ static struct dentry *swvfs_walk_verify(struct super_block *sb, char *path,
  * its forwarding index / directory-move redirects and verifies against the
  * filer before answering). Returns a kmalloc'd NUL-terminated path, or NULL if
  * the daemon can't resolve it. */
-static char *swvfs_resolve_upcall(u64 ino, bool is_dir, const char *encoded)
+static char *swvfs_resolve_upcall(u64 ino, u32 kind, const char *encoded)
 {
 	struct swvfs_request *r = swvfs_make_req(SWVFS_OP_RESOLVE, encoded,
 						 strlen(encoded), NULL, 0,
@@ -3131,7 +3180,7 @@ static char *swvfs_resolve_upcall(u64 ino, bool is_dir, const char *encoded)
 	if (!r)
 		return NULL;
 	r->req.offset = ino;
-	r->req.mode = is_dir ? 1 : 0;
+	r->req.mode = kind;
 	r->data = kmalloc(SWVFS_PATH_MAX, GFP_KERNEL);
 	if (!r->data) {
 		swvfs_free_req(r);
@@ -3155,25 +3204,25 @@ static struct dentry *seaweedvfs_fh_to_dentry(struct super_block *sb,
 					      int fh_type)
 {
 	u64 ino;
-	bool is_dir;
-	char *path = swvfs_fh_decode(fid, fh_len, fh_type, &ino, &is_dir);
+	u32 kind;
+	char *path = swvfs_fh_decode(fid, fh_len, fh_type, &ino, &kind);
 	struct dentry *res;
 	char *cur;
 
 	if (IS_ERR_OR_NULL(path))
 		return ERR_CAST(path);	/* NULL -> knfsd reports ESTALE */
-	res = swvfs_walk_verify(sb, path, ino, is_dir); /* consumes path's bytes */
+	res = swvfs_walk_verify(sb, path, ino, kind); /* consumes path's bytes */
 	if (IS_ERR(res)) {
 		/* Renamed? The daemon resolves the handle's ORIGINAL path (the
 		 * walk above strsep-mutated our copy, so re-derive it from the
 		 * wire bytes) through its forwarding index. */
 		kfree(path);
-		path = swvfs_fh_decode(fid, fh_len, fh_type, &ino, &is_dir);
+		path = swvfs_fh_decode(fid, fh_len, fh_type, &ino, &kind);
 		if (IS_ERR_OR_NULL(path))
 			return ERR_CAST(path);
-		cur = swvfs_resolve_upcall(ino, is_dir, path);
+		cur = swvfs_resolve_upcall(ino, kind, path);
 		if (cur) {
-			res = swvfs_walk_verify(sb, cur, ino, is_dir);
+			res = swvfs_walk_verify(sb, cur, ino, kind);
 			kfree(cur);
 		}
 	}
