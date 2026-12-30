@@ -364,6 +364,9 @@ static void swvfs_track_reply(struct swvfs_request *r)
 		    r->reply.error == -ESTALE ||
 		    r->reply.nentries != SWVFS_UNSAVED)
 			swvfs_note_lost(ino, r->si);
+		else if (r->si->writers == r->si->closing && !r->si->told)
+			/* Kept for another mount, which may have another file. */
+			mapping_set_error(r->si->vfs_inode.i_mapping, -EIO);
 	} else if (r->req.op == SWVFS_OP_FLUSH) {
 		if (r->reply.error == -ESTALE)
 			swvfs_note_lost(ino, NULL);
