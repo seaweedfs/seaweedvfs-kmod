@@ -221,8 +221,10 @@ struct swvfs_inode {
 		    * DIRECTORIES whose ino is a path hash: tells two colliding
 		    * paths apart so they never fuse into one inode. 0 for files
 		    * and directories with a stored ino (it is alias-shared/
-		    * rename-stable — see swvfs_iget_key) and the root. */
+		    * rename-stable — see swvfs_iget_key) and the root, except
+		    * for copies (see swvfs_cached_inode). */
 	bool stored; /* a directory whose ino is the stored one */
+	u32 link_id; /* the same for all names of a hard-linked file, or 0 */
 	s64 indexed; /* daemon connection told of a handle (SWVFS_OP_INDEX), or 0 */
 	/* Files open for writing. While there are some, the inode is in
 	 * swvfs_writers, and unsaved says if the daemon has changes that it loses
@@ -247,6 +249,7 @@ static inline struct swvfs_inode *SWVFS_I(struct inode *inode)
 }
 
 static void swvfs_kick(void);
+static struct inode *swvfs_next_inode(struct super_block *sb, u64 ino, u64 *from);
 
 /* Allocate a request for `op` carrying path1 (+ optional path2, data). */
 static struct swvfs_request *swvfs_make_req(u32 op, const char *p1, size_t l1,
@@ -599,13 +602,14 @@ static void swvfs_invalidate(u64 ino)
 	atomic64_inc(&swvfs_stat_inval_push);
 	down_read(&swvfs_sb_sem);
 	list_for_each_entry(m, &swvfs_mounts, node) {
-		struct inode *inode = ilookup(m->sb, ino);
+		struct inode *inode;
+		u64 from = 0;
 
-		if (!inode)
-			continue;
-		atomic64_inc(&swvfs_stat_inval_inode);
-		swvfs_drop_cached(inode);
-		iput(inode);
+		while ((inode = swvfs_next_inode(m->sb, ino, &from))) {
+			atomic64_inc(&swvfs_stat_inval_inode);
+			swvfs_drop_cached(inode);
+			iput(inode);
+		}
 	}
 	up_read(&swvfs_sb_sem);
 }
@@ -1197,7 +1201,7 @@ static int swvfs_status_show(struct seq_file *m, void *v)
 	up_read(&swvfs_sb_sem);
 
 	seq_printf(m, "version: %s\n", SEAWEEDVFS_VERSION);
-	seq_puts(m, "features: stored-dir-ino\n");
+	seq_puts(m, "features: stored-dir-ino link-id\n");
 	seq_printf(m, "daemon: %s\n", connected ? "connected" : "disconnected");
 	seq_printf(m, "transport: %s\n", tp_names[transport]);
 	seq_printf(m, "daemon_uptime_s: %lu\n", uptime);
@@ -1252,6 +1256,9 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
 		 * directory no longer satisfies a stale handle. 0 = unknown. */
 		inode->i_generation = a->rdev;
 		inode->i_rdev = 0;
+	} else if (S_ISREG(a->mode) || S_ISLNK(a->mode)) {
+		SWVFS_I(inode)->link_id = a->rdev;
+		inode->i_rdev = 0;
 	} else {
 		/* a->rdev is the portable new_encode_dev() form (matching
 		 * FUSE/SeaweedFS on-disk layout); decode into a kernel dev_t. */
@@ -1285,11 +1292,10 @@ static void swvfs_apply_attr(struct inode *inode, const struct swvfs_attr *a)
  * parent's ident (see swvfs_ident), so it survives collision propagation:
  * FNV-collided parents produce colliding same-named children, whose keys then
  * differ only through the chained parent idents. (Userspace still sees
- * equal st_ino for a colliding pair, and a daemon invalidation push —
- * addressed by ino — reaches only the first match; the attr TTL and
- * directory-generation backstops cover the other.)
+ * equal st_ino for a colliding pair.)
  *
- * FILES, and directories with a stored ino, keep ident 0 — identity
+ * FILES, and directories with a stored ino, keep ident 0, except for copies
+ * (see swvfs_cached_inode) — identity
  * is the daemon ino alone, exactly the old
  * iget_locked semantics. A file's ino is NOT a path hash when the filer has
  * more to say: it is the stored per-entry inode (stable across renames) or
@@ -1304,6 +1310,8 @@ struct swvfs_iget_key {
 	u64 ident;
 };
 
+#define SWVFS_IDENT_COPY BIT_ULL(63) /* the ident of a copy, with a count */
+
 static u64 swvfs_ident(struct inode *dir, const struct qstr *name)
 {
 	/* Chain the parent's own ident into the child's. The daemon's path-hash
@@ -1314,8 +1322,9 @@ static u64 swvfs_ident(struct inode *dir, const struct qstr *name)
 	 * first diverged (their own sibling names, or an ancestor's), so
 	 * hashing them in keeps every descendant pair distinct; hash_64
 	 * breaks the linearity a plain XOR chain would keep. */
-	return hash_64(SWVFS_I(dir)->ident ^ dir->i_ino, 64) ^
-	       full_name_hash(NULL, name->name, name->len);
+	return (hash_64(SWVFS_I(dir)->ident ^ dir->i_ino, 64) ^
+		full_name_hash(NULL, name->name, name->len)) &
+	       ~SWVFS_IDENT_COPY;
 }
 
 static int swvfs_iget_test(struct inode *inode, void *data)
@@ -1334,8 +1343,48 @@ static int swvfs_iget_set(struct inode *inode, void *data)
 	return 0;
 }
 
+struct swvfs_scan {
+	u64 ino;
+	u64 from;
+	u64 ident;
+	bool found;
+};
+
+static int swvfs_scan_test(struct inode *inode, void *data)
+{
+	struct swvfs_scan *s = data;
+	u64 ident = SWVFS_I(inode)->ident;
+
+	if (inode->i_ino == s->ino && ident >= s->from &&
+	    (!s->found || ident < s->ident)) {
+		s->ident = ident;
+		s->found = true;
+	}
+	return 0;
+}
+
+/* The cached inode with this number that has the lowest ident not below *from. */
+static struct inode *swvfs_next_inode(struct super_block *sb, u64 ino, u64 *from)
+{
+	for (;;) {
+		struct swvfs_scan scan = { .ino = ino, .from = *from };
+		struct swvfs_iget_key key = { .ino = ino };
+		struct inode *inode;
+
+		ilookup5(sb, ino, swvfs_scan_test, &scan);
+		if (!scan.found)
+			return NULL;
+		*from = scan.ident + 1;
+		key.ident = scan.ident;
+		inode = ilookup5(sb, ino, swvfs_iget_test, &key);
+		if (inode)
+			return inode;
+	}
+}
+
 /* Get-or-create an inode with the daemon-assigned (hashed) number; `dir` and
- * `name` are the entry it was resolved under (the identity tiebreak above). */
+ * `name` are the entry it was resolved under (the identity tiebreak above), and
+ * `copy` is the ident if it is a copy of a cached one. */
 /* `trust` says the attrs come from our own mutation (create/mkdir/mknod/symlink),
  * so reinitialize even a reused inode and drop its page cache: a path-hashed ino
  * can resolve to an unlink-while-open inode still cached at nlink 0 with stale
@@ -1345,12 +1394,12 @@ static int swvfs_iget_set(struct inode *inode, void *data)
  * getattr refreshes it instead. */
 static struct inode *swvfs_iget(struct super_block *sb,
 				const struct swvfs_attr *a, struct inode *dir,
-				const struct qstr *name, bool trust)
+				const struct qstr *name, u64 copy, bool trust)
 {
 	struct swvfs_iget_key key = {
 		.ino = a->ino,
 		.ident = S_ISDIR(a->mode) && !(a->mode & SWVFS_MODE_STORED_INO) ?
-				 swvfs_ident(dir, name) : 0,
+				 swvfs_ident(dir, name) : copy,
 	};
 	struct inode *inode = iget5_locked(sb, a->ino, swvfs_iget_test,
 					   swvfs_iget_set, &key);
@@ -1694,6 +1743,230 @@ static void swvfs_stamp_dentry(struct dentry *dentry, unsigned int gen)
 	dentry->d_fsdata = (void *)(unsigned long)gen;
 }
 
+/* The dentry after `prev` (whose reference is dropped) that has the inode. */
+static struct dentry *swvfs_next_alias(struct inode *inode, struct dentry *prev)
+{
+	struct dentry *next;
+
+	spin_lock(&inode->i_lock);
+	next = hlist_entry_safe(prev ? prev->SWVFS_D_ALIAS.next :
+				       inode->i_dentry.first,
+				struct dentry, SWVFS_D_ALIAS);
+	dget(next);
+	spin_unlock(&inode->i_lock);
+	dput(prev);
+	return next;
+}
+
+static bool swvfs_cached_at(struct inode *inode, struct inode *dir,
+			    const struct qstr *name)
+{
+	struct dentry *alias;
+	bool same = false;
+
+	spin_lock(&inode->i_lock);
+	hlist_for_each_entry(alias, &inode->i_dentry, SWVFS_D_ALIAS) {
+		spin_lock(&alias->d_lock);
+		same = d_inode(alias->d_parent) == dir &&
+		       alias->d_name.len == name->len &&
+		       !memcmp(alias->d_name.name, name->name, name->len);
+		spin_unlock(&alias->d_lock);
+		if (same)
+			break;
+	}
+	spin_unlock(&inode->i_lock);
+	return same;
+}
+
+static u32 swvfs_link_id(const struct swvfs_attr *a)
+{
+	return S_ISREG(a->mode) || S_ISLNK(a->mode) ? a->rdev : 0;
+}
+
+/* Whether two files with one number are links of one file. A daemon that sends no
+ * ids leaves only the link counts to tell. */
+static bool swvfs_same_link(u32 id, u32 nlink, u32 other_id, u32 other_nlink)
+{
+	return id || other_id ? id == other_id : nlink > 1 && other_nlink > 1;
+}
+
+/* Whether `dentry`, which had what is in `a`, still has it and is not a link of the
+ * file in `is`, which was read later: 1, 0 or an error. */
+static int swvfs_is_copy(struct dentry *dentry, const struct swvfs_attr *a,
+			 const struct swvfs_attr *is)
+{
+	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, dentry);
+	const struct swvfs_attr *now;
+	int err;
+
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	now = &r->reply.attr;
+	err = swvfs_send(r);
+	if (err == -ENOENT ||
+	    (!err && (now->ino != a->ino || ((now->mode ^ a->mode) & S_IFMT))))
+		err = -ESTALE;
+	if (!err)
+		err = S_ISDIR(a->mode) ||
+		      !swvfs_same_link(swvfs_link_id(is), is->nlink,
+				       swvfs_link_id(now), now->nlink);
+	swvfs_free_req(r);
+	return err;
+}
+
+/* Ask the daemon if the name of `alias` still has the number that it gave with `a`
+ * for `dentry`, and is not just another link of that file: 1, 0 or an error. */
+static int swvfs_is_other_object(struct dentry *alias, struct dentry *dentry,
+				 const struct swvfs_attr *a)
+{
+	struct swvfs_request *r = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, alias);
+
+	while (!IS_ERR(r)) {
+		const struct swvfs_attr *is = &r->reply.attr;
+		struct swvfs_request *again;
+		int err = swvfs_send(r);
+		bool moved;
+
+		if (!err && is->ino == a->ino && !((is->mode ^ a->mode) & S_IFMT)) {
+			err = swvfs_is_copy(dentry, a, is);
+			swvfs_free_req(r);
+			return err;
+		}
+		if (err && err != -ENOENT) {
+			swvfs_free_req(r);
+			return err;
+		}
+		/* Not there, unless a rename in this mount came between. */
+		again = swvfs_req_from_dentry(SWVFS_OP_LOOKUP, alias);
+		moved = !IS_ERR(again) &&
+			(again->payload_len != r->payload_len ||
+			 memcmp(again->payload, r->payload, r->payload_len));
+		swvfs_free_req(r);
+		if (!moved && !IS_ERR(again)) {
+			swvfs_free_req(again);
+			return 0;
+		}
+		r = again;
+	}
+	return PTR_ERR(r);
+}
+
+/* The cached inode for the entry `dentry` of `dir`, or NULL if it needs a new one,
+ * with *copy as its ident.
+ *
+ * A number that is cached under another name does not say that this is the same
+ * object. After a rename by another client it is, and so for a hard link. But
+ * fs.meta.save and fs.meta.load copy a directory with its numbers, and a copy
+ * that got the inode of the original would share its pages, and for a directory
+ * d_splice_alias() would move the dentry of the original: files open below it
+ * would be written to the copy. So ask if the other name still has the number.
+ * Without `ask`, this is -EAGAIN. */
+static struct inode *swvfs_cached_inode(struct inode *dir,
+					struct dentry *dentry,
+					const struct swvfs_attr *a, bool ask,
+					u64 *copy)
+{
+	static atomic64_t copies;
+	struct inode *inode;
+	u64 from = 0;
+
+	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
+		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT) &&
+		    ((!S_ISDIR(a->mode) &&
+		      swvfs_same_link(swvfs_link_id(a), a->nlink,
+				      SWVFS_I(inode)->link_id, inode->i_nlink)) ||
+		     swvfs_cached_at(inode, dir, &dentry->d_name)))
+			return inode;
+		iput(inode);
+	}
+	if (!from)
+		return NULL;
+	from = 0;
+	while ((inode = swvfs_next_inode(dir->i_sb, a->ino, &from))) {
+		struct dentry *alias = NULL;
+		int other = 1;
+
+		if (!ask) {
+			iput(inode);
+			return ERR_PTR(-EAGAIN);
+		}
+		/* Removed here, it was not renamed. */
+		if (inode->i_nlink && !((inode->i_mode ^ a->mode) & S_IFMT)) {
+			while ((alias = swvfs_next_alias(inode, alias))) {
+				other = swvfs_is_other_object(alias, dentry, a);
+				if (other)
+					break;
+			}
+			dput(alias);
+		}
+		if (!other)
+			return inode;
+		iput(inode);
+		if (other < 0)
+			return ERR_PTR(other);
+		*copy = SWVFS_IDENT_COPY | atomic64_inc_return(&copies);
+	}
+	return NULL;
+}
+
+/* The numbers being looked up: from the search for a cached inode until the dentry
+ * has it. Another lookup of the number in this mount waits. */
+struct swvfs_splicing {
+	struct list_head node;
+	struct super_block *sb;
+	u64 ino;
+};
+static LIST_HEAD(swvfs_splicing);
+static DEFINE_SPINLOCK(swvfs_splicing_lock);
+static DECLARE_WAIT_QUEUE_HEAD(swvfs_spliced);
+
+static bool swvfs_splice_begin(struct swvfs_splicing *mine)
+{
+	struct swvfs_splicing *s;
+	bool busy = false;
+
+	spin_lock(&swvfs_splicing_lock);
+	list_for_each_entry(s, &swvfs_splicing, node)
+		busy |= s->sb == mine->sb && s->ino == mine->ino;
+	if (!busy)
+		list_add(&mine->node, &swvfs_splicing);
+	spin_unlock(&swvfs_splicing_lock);
+	return !busy;
+}
+
+static void swvfs_splice_end(struct swvfs_splicing *mine)
+{
+	spin_lock(&swvfs_splicing_lock);
+	list_del(&mine->node);
+	spin_unlock(&swvfs_splicing_lock);
+	wake_up_all(&swvfs_spliced);
+}
+
+/* Give the dentry the inode for what the daemon found under its name. */
+static struct dentry *swvfs_splice(struct inode *dir, struct dentry *dentry,
+				   const struct swvfs_attr *a, bool ask)
+{
+	struct swvfs_splicing mine = { .sb = dir->i_sb, .ino = a->ino };
+	struct inode *inode = NULL;
+	struct dentry *res;
+	u64 copy = 0;
+
+	if (!swvfs_splice_begin(&mine)) {
+		if (!ask)
+			return ERR_PTR(-EAGAIN);
+		if (wait_event_killable(swvfs_spliced, swvfs_splice_begin(&mine)))
+			return ERR_PTR(-EINTR);
+	}
+	if (!S_ISDIR(a->mode) || (a->mode & SWVFS_MODE_STORED_INO))
+		inode = swvfs_cached_inode(dir, dentry, a, ask, &copy);
+	if (!inode)
+		inode = swvfs_iget(dir->i_sb, a, dir, &dentry->d_name, copy,
+				   false);
+	res = d_splice_alias(inode, dentry);
+	swvfs_splice_end(&mine);
+	return res;
+}
+
 /* readdirplus: instantiate the child dentry+inode with the attrs the daemon
  * already returned, so the follow-up lookup/getattr for `ls -l` hit the cache. */
 static void swvfs_prime_dcache(struct dentry *parent, struct swvfs_dirent *d,
@@ -1701,7 +1974,6 @@ static void swvfs_prime_dcache(struct dentry *parent, struct swvfs_dirent *d,
 {
 	struct qstr name;
 	struct dentry *dentry, *alias;
-	struct inode *inode;
 
 	name.name = d->name;
 	name.len = min_t(u32, d->namelen, SWVFS_NAME_MAX);
@@ -1719,13 +1991,7 @@ static void swvfs_prime_dcache(struct dentry *parent, struct swvfs_dirent *d,
 	dentry = d_alloc(parent, &name);
 	if (!dentry)
 		return;
-	inode = swvfs_iget(parent->d_sb, &d->attr, d_inode(parent), &name,
-			   false);
-	if (IS_ERR(inode)) {
-		dput(dentry);
-		return;
-	}
-	alias = d_splice_alias(inode, dentry);
+	alias = swvfs_splice(d_inode(parent), dentry, &d->attr, false);
 	if (!IS_ERR(alias))
 		swvfs_stamp_dentry(alias ? alias : dentry, gen);
 	if (!IS_ERR_OR_NULL(alias))
@@ -1831,7 +2097,6 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 					unsigned int flags)
 {
 	struct swvfs_request *r;
-	struct inode *inode = NULL;
 	struct dentry *res;
 	unsigned int gen;
 	int err;
@@ -1848,19 +2113,13 @@ static struct dentry *seaweedvfs_lookup(struct inode *dir,
 	 * races this lookup makes d_revalidate re-resolve the name. */
 	gen = atomic_read(&SWVFS_I(dir)->cache_gen);
 	err = swvfs_send(r);
-	if (err == 0) {
-		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, false);
-		if (IS_ERR(inode)) {
-			err = PTR_ERR(inode);
-			inode = NULL;
-		}
-	}
+	if (err == 0)
+		res = swvfs_splice(dir, dentry, &r->reply.attr, true);
+	else if (err == -ENOENT)
+		res = d_splice_alias(NULL, dentry); /* negative */
+	else
+		res = ERR_PTR(err);
 	swvfs_free_req(r);
-
-	if (err && err != -ENOENT)
-		return ERR_PTR(err);
-	res = d_splice_alias(inode, dentry); /* inode == NULL on ENOENT → negative */
 	if (!IS_ERR(res))
 		swvfs_stamp_dentry(res ? res : dentry, gen);
 	return res;
@@ -1983,7 +2242,7 @@ static int swvfs_make(struct inode *dir, struct dentry *dentry, umode_t mode,
 	err = swvfs_send(r);
 	if (err == 0) {
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, 0, true);
 		if (IS_ERR(inode)) {
 			err = PTR_ERR(inode);
 		} else {
@@ -2071,7 +2330,7 @@ static int seaweedvfs_atomic_open(struct inode *dir, struct dentry *dentry,
 		struct dentry *alias = NULL;
 
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, 0, true);
 		swvfs_free_req(r);
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
@@ -2141,7 +2400,7 @@ static int seaweedvfs_mknod(SWVFS_IDMAP idmap, struct inode *dir,
 	err = swvfs_send(r);
 	if (err == 0) {
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, 0, true);
 		if (IS_ERR(inode))
 			err = PTR_ERR(inode);
 		else {
@@ -2327,7 +2586,7 @@ static int seaweedvfs_symlink(SWVFS_IDMAP idmap, struct inode *dir,
 	err = swvfs_send(r);
 	if (err == 0) {
 		inode = swvfs_iget(dir->i_sb, &r->reply.attr, dir,
-				   &dentry->d_name, true);
+				   &dentry->d_name, 0, true);
 		if (IS_ERR(inode))
 			err = PTR_ERR(inode);
 		else {
@@ -3160,6 +3419,7 @@ static struct inode *swvfs_alloc_inode(struct super_block *sb)
 	atomic_set(&si->cache_gen, 0);
 	si->ident = 0;
 	si->stored = false;
+	si->link_id = 0;
 	si->indexed = 0;
 	si->writers = 0;
 	si->closing = 0;
