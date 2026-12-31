@@ -8,10 +8,6 @@
 
 obj-m += seaweedvfs.o
 
-# kbuild reads this file too, where the probes would fail. DKMS sets KERNELRELEASE
-# itself, so that does not tell.
-ifndef KBUILD_EXTMOD
-
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 
@@ -39,7 +35,6 @@ compat-config.h: FORCE
 	@$(call probe,create_no_excl,HAVE_CREATE_NO_EXCL)
 	@$(call probe,const_mnt_idmap,HAVE_CONST_MNT_IDMAP)
 	@$(call probe,mkdir_dentry,HAVE_MKDIR_DENTRY)
-	@$(call probe,dentry_d_alias,HAVE_DENTRY_D_ALIAS)
 	@rm -f compat-probes/Kbuild compat-probes/*.o compat-probes/*.ko \
 		compat-probes/*.mod* compat-probes/.*.cmd \
 		compat-probes/modules.order compat-probes/Module.symvers 2>/dev/null || true
@@ -50,5 +45,3 @@ clean:
 
 FORCE:
 .PHONY: all clean FORCE
-
-endif
