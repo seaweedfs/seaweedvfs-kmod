@@ -1,5 +1,11 @@
 # SeaweedFS kernel VFS module
 
+> [!IMPORTANT]
+> This repository has moved to [`seaweed-vfs/kernel/`](https://github.com/seaweedfs/seaweedfs/tree/master/seaweed-vfs/kernel) in seaweedfs/seaweedfs and is archived. The text below is out of date.
+>
+> - To install, see [Kernel Mount](https://github.com/seaweedfs/seaweedfs/wiki/Kernel-Mount). Packages from 0.2.13 on are in the [seaweedfs releases](https://github.com/seaweedfs/seaweedfs/releases?q=seaweed-vfs&expanded=true).
+> - Report problems in the [seaweedfs issues](https://github.com/seaweedfs/seaweedfs/issues).
+
 [![kernel build matrix](https://github.com/seaweedfs/seaweedvfs-kmod/actions/workflows/build-matrix.yml/badge.svg)](https://github.com/seaweedfs/seaweedvfs-kmod/actions/workflows/build-matrix.yml)
 
 `seaweedvfs` is a Linux kernel filesystem client for [SeaweedFS](https://github.com/seaweedfs/seaweedfs):
